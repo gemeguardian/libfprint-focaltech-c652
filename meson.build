@@ -5,7 +5,10 @@ project('libfprint-focaltech-c652', ['c', 'cpp'],
 
 tod    = dependency('libfprint-2-tod-1')
 gusb   = dependency('gusb')
-opencv = dependency('opencv4')
+opencv = dependency('opencv5', required: false)
+if not opencv.found()
+  opencv = dependency('opencv4')
+endif
 fprint = dependency('libfprint-2')
 m      = meson.get_compiler('c').find_library('m')
 
