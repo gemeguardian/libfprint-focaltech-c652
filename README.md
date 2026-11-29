@@ -42,6 +42,23 @@ sudo pam-auth-update --enable fprintd    # fingerprint for login and sudo
 The driver is a [libfprint-TOD](https://launchpad.net/ubuntu/+source/libfprint) plugin. It does not
 replace any system package. To remove it: `fprintd-delete "$USER"`, then `./scripts/uninstall.sh`.
 
+## Install (Arch Linux / CachyOS)
+
+Install `libfprint-tod` from the AUR (replaces `libfprint` with TOD support) along with build dependencies:
+
+```sh
+paru -S libfprint-tod fprintd meson ninja opencv libgusb   # or yay
+git clone https://github.com/ryryry-3302/libfprint-focaltech-c652.git && cd libfprint-focaltech-c652
+meson setup build --prefix=/usr
+ninja -C build
+sudo ninja -C build install
+sudo systemctl enable --now fprintd.service
+fprintd-enroll -f right-index-finger                       # 40 touches: move around your fingertip
+fprintd-verify
+```
+
+To enable fingerprint auth for `sudo` / `polkit`, add `auth sufficient pam_fprintd.so` at the top of `/etc/pam.d/sudo` (and `/etc/pam.d/polkit-1`).
+
 ### How it works
 
 - **Enrolment:** 40 touches, each stored as SIFT features (never images). Touches
