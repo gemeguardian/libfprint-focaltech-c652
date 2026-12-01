@@ -144,3 +144,10 @@ LGPL-2.1-or-later (see [LICENSE](LICENSE)), the same as libfprint.
 
 Not affiliated with FocalTech or Holtek. A sensor this small gives
 convenience-level security, not protection against a determined attacker.
+
+## Optional Ubuntu GNOME helpers
+
+For separate GNOME fingerprint routing, three authentication attempts and an
+opt-in 2808:c652 runtime-power workaround, see
+[Ubuntu integration](docs/UBUNTU-INTEGRATION.md). Installation does not run
+these helpers or alter PAM automatically.

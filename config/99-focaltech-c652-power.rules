@@ -1,0 +1,2 @@
+# Work around unreliable runtime resume on FocalTech 2808:c652 only.
+ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2808", ATTR{idProduct}=="c652", TEST=="power/control", ENV{ID_AUTOSUSPEND}="0", ATTR{power/control}="on"

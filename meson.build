@@ -34,3 +34,10 @@ executable('accuracy_eval', 'tools/accuracy_eval.cpp', include_directories: incl
 protocol_test = executable('protocol_test', 'tools/protocol_test.c', link_with: ftmatch,
   dependencies: [tod, fprint, gusb, opencv, m], c_args: ['-Wno-unused-parameter'])
 test('capture-protocol', protocol_test)
+
+# Optional Ubuntu/GNOME configuration: tests use temporary system trees only.
+python = find_program('python3')
+test('gnome-pam-integration', python, args: ['-B', files('tools/pam_integration_test.py')], timeout: 30)
+test('gnome-pam-transactions', python, args: ['-B', files('tools/pam_transaction_test.py')], timeout: 30)
+test('gnome-pam-generator', python, args: ['-B', files('tools/pam_generator_test.py')], timeout: 90)
+test('reader-power-configuration', python, args: ['-B', files('tools/reader_power_test.py')], timeout: 30)
