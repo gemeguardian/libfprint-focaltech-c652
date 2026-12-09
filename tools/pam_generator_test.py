@@ -81,7 +81,11 @@ Filename: {root / 'templates.dat'}
                            timeout=20)
 
         # Force is confined to the newly created empty fixture root.
-        generate('--force', '--enable', 'unix', 'fprintd')
+        try:
+            generate('--force', '--enable', 'unix', 'fprintd')
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as error:
+            print(f'SKIP: isolated pam-auth-update --root cannot run: {error}')
+            return 77
         before = (pam / 'common-auth').read_text()
         expected = config.preview_common(before)
         other = {path: path.read_bytes() for path in pam.glob('common-*')

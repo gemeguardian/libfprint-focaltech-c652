@@ -3,6 +3,8 @@
 import argparse
 import datetime
 import difflib
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -63,16 +65,33 @@ def configure_gdm(text):
     return result
 
 
-def atomic_text(path, text):
+def atomic_bytes(path, content, metadata=None):
     fd, temp = tempfile.mkstemp(prefix=path.name + '.', dir=path.parent)
     try:
-        with os.fdopen(fd, 'w') as output:
-            output.write(text)
-        os.chmod(temp, 0o644)
+        with os.fdopen(fd, 'wb') as output:
+            output.write(content)
+            if metadata is not None:
+                info = metadata.stat()
+                if os.geteuid() == 0:
+                    os.fchown(output.fileno(), info.st_uid, info.st_gid)
+                os.fchmod(output.fileno(), info.st_mode & 0o7777)
+            else:
+                os.fchmod(output.fileno(), 0o644)
+            output.flush()
+            os.fsync(output.fileno())
         os.replace(temp, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
+
+
+def atomic_text(path, text):
+    atomic_bytes(path, text.encode())
 
 
 def pam_update(*options):
@@ -80,62 +99,109 @@ def pam_update(*options):
                    env={**os.environ, 'DEBIAN_FRONTEND': 'noninteractive'}, check=True)
 
 
-def restore(backup):
+def tracked_paths():
+    return sorted(set([PROFILE, GDM, COMMON] +
+                      list(system_path('etc/pam.d').glob('common-*')) +
+                      [system_path('var/lib/pam') / name for name in
+                       ('auth', 'account', 'password', 'session', 'session-noninteractive', 'seen')]))
+
+
+def snapshot():
+    return {str(path.relative_to(SYSTEM_ROOT)):
+            hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+            for path in tracked_paths()}
+
+
+def restore(backup, *, failed_apply=False):
     root = system_path('var/backups/focaltech-pam').resolve()
     backup = backup.resolve()
-    if backup.parent != root or not (backup / 'etc/pam.d/common-auth').is_file():
-        raise ValueError('Invalid PAM backup directory')
+    manifest_path = backup / 'before.json'
+    if backup.parent != root or not manifest_path.is_file():
+        raise ValueError('Invalid PAM backup directory (a transaction manifest is required)')
+    before = json.loads(manifest_path.read_text())
+    allowed = set(snapshot())
+    if not set(before).issubset(allowed) or 'etc/pam.d/common-auth' not in before:
+        raise ValueError('Invalid PAM backup manifest')
+    # Check every live file before running the generator or restoring anything.
+    if not failed_apply:
+        post = backup / 'after.json'
+        if not post.is_file() or snapshot() != json.loads(post.read_text()):
+            raise ValueError('PAM configuration changed after apply; rollback refused. '
+                             'Review the backup and current configuration manually.')
+    for relative, digest in before.items():
+        if digest is not None:
+            source = backup / relative
+            if hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+                raise ValueError(f'PAM backup is damaged: {source}')
+    original_profile = before[str(PROFILE.relative_to(SYSTEM_ROOT))]
     try:
-        pam_update('--disable', 'fprintd-gnome', '--enable', 'fprintd')
+        if original_profile is None and PROFILE.exists():
+            pam_update('--disable', 'fprintd-gnome', '--enable', 'fprintd')
     finally:
-        for source in backup.rglob('*'):
-            if source.is_file():
-                relative = source.relative_to(backup)
-                target = SYSTEM_ROOT / relative
-                if relative.parts[:2] == ('etc', 'pam.d') or relative.parts[:3] == ('var', 'lib', 'pam'):
-                    shutil.copy2(source, target)
-        PROFILE.unlink(missing_ok=True)
+        # Same-directory rename prevents a failed write from truncating live PAM.
+        for relative, digest in before.items():
+            target = SYSTEM_ROOT / relative
+            if digest is None:
+                target.unlink(missing_ok=True)
+            else:
+                source = backup / relative
+                if hashlib.sha256(source.read_bytes()).hexdigest() != digest:
+                    raise ValueError(f'PAM backup is damaged: {source}')
+                atomic_bytes(target, source.read_bytes(), metadata=source)
+
+
+def read_configuration():
+    if not GDM.is_file():
+        raise ValueError('GNOME fingerprint service is missing: '
+                         f'{GDM}. Install/configure GDM before using this helper.')
+    return COMMON.read_text(), GDM.read_text()
 
 
 def apply():
-    old_common, old_gdm = COMMON.read_text(), GDM.read_text()
+    old_common, old_gdm = read_configuration()
     expected = preview_common(old_common)
     new_gdm = configure_gdm(old_gdm)
-    if PROFILE.exists():
-        if (PROFILE.read_text() == PROFILE_TEXT and
-                normalized(old_common) == normalized(expected) and old_gdm == new_gdm):
+    existing = PROFILE.exists()
+    if existing:
+        if PROFILE.read_text() != PROFILE_TEXT:
+            raise ValueError('Custom profile already exists; review it before changing it')
+        if normalized(old_common) != normalized(expected):
+            raise ValueError('Managed profile exists but common-auth has changed; review it first')
+        if old_gdm == new_gdm:
             print('GNOME fingerprint integration is already configured.')
             return
-        raise ValueError('Custom profile already exists; review it before changing it')
     if not system_path('usr/share/pam-configs/fprintd').is_file():
         raise ValueError('The original fprintd PAM profile is missing')
     root = system_path('var/backups/focaltech-pam')
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    backup = root / (datetime.datetime.now().strftime('%Y%m%d-%H%M%S') + f'-{os.getpid()}')
-    backup.mkdir(mode=0o700)
-    sources = list(system_path('etc/pam.d').glob('common-*')) + [GDM]
-    unchanged = {path: path.read_bytes() for path in sources
-                 if path not in (COMMON, GDM) and path.is_file()}
-    sources += [system_path('var/lib/pam') / name for name in
-                ('auth', 'account', 'password', 'session', 'session-noninteractive', 'seen')]
-    for source in sources:
-        if source.is_file():
-            target = backup / source.relative_to(SYSTEM_ROOT)
+    backup = Path(tempfile.mkdtemp(prefix=datetime.datetime.now().strftime('%Y%m%d-%H%M%S-'),
+                                   dir=root))
+    before = snapshot()
+    unchanged = {path: path.read_bytes() for path in tracked_paths()
+                 if path not in (COMMON, GDM, PROFILE) and path.is_file()}
+    for relative, digest in before.items():
+        if digest is not None:
+            source = SYSTEM_ROOT / relative
+            target = backup / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
+    atomic_text(backup / 'before.json', json.dumps(before, sort_keys=True))
     print(f'Backup: {backup}', flush=True)
     print(f'Rollback: sudo python3 {Path(__file__).resolve()} --rollback {backup}', flush=True)
     try:
-        atomic_text(PROFILE, PROFILE_TEXT)
-        pam_update('--disable', 'fprintd', '--enable', 'fprintd-gnome')
+        if not existing:
+            atomic_text(PROFILE, PROFILE_TEXT)
+            pam_update('--disable', 'fprintd', '--enable', 'fprintd-gnome')
         if normalized(COMMON.read_text()) != normalized(expected):
             raise ValueError('Generated common-auth differs from the tested stack')
         for path, content in unchanged.items():
-            if path.read_bytes() != content:
+            # Generator state is expected to change when enabling the profile.
+            if path.parent == COMMON.parent and path.read_bytes() != content:
                 raise ValueError(f'Unrelated PAM stack changed: {path}')
         atomic_text(GDM, new_gdm)
+        atomic_text(backup / 'after.json', json.dumps(snapshot(), sort_keys=True))
     except BaseException:
-        restore(backup)
+        restore(backup, failed_apply=True)
         raise
     print('GNOME fingerprint: 3 attempts; gdm-password skips fingerprint scanning.')
     print('Password modules and the match threshold are unchanged.')
@@ -156,13 +222,17 @@ def main():
         else:
             apply()
         return
+    old_common, old_gdm = read_configuration()
     for path, before, after in [
-        (COMMON, COMMON.read_text(), preview_common(COMMON.read_text())),
-        (GDM, GDM.read_text(), configure_gdm(GDM.read_text()))]:
+        (COMMON, old_common, preview_common(old_common)),
+        (GDM, old_gdm, configure_gdm(old_gdm))]:
         print(''.join(difflib.unified_diff(before.splitlines(True), after.splitlines(True),
                                          fromfile=str(path), tofile=str(path))), end='')
     print('\nNew pam-auth-update profile:\n' + PROFILE_TEXT)
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f'Error: {error}') from None

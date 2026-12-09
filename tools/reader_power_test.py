@@ -25,6 +25,7 @@ class ReaderPowerTests(unittest.TestCase):
         script = (REPO / 'scripts/configure-reader-power.sh').read_text()
         replacements = {
             '/etc/udev/rules.d/99-focaltech-c652-power.rules': str(self.rule),
+            '/var/lib/focaltech-c652-power': str(self.root / 'saved-state'),
             '/sys/bus/usb/devices/': str(self.root / 'devices') + '/',
         }
         for original, replacement in replacements.items():
@@ -105,7 +106,7 @@ else:
                 else:
                     self.assertFalse(self.rule.exists())
         actions = [call[1] for call in self.calls() if call[0] == 'systemctl']
-        self.assertEqual(actions, ['is-active', 'stop', 'start'] * 3)
+        self.assertEqual(actions, ['is-active', 'stop', 'start'] * 2)
 
     def test_apply_and_rollback_preserve_inactive_service(self):
         self.device()
@@ -119,8 +120,13 @@ else:
         self.run_script('--apply', success=False)
         self.assert_no_mutations()
         self.assertFalse(self.rule.exists())
-        shutil.copyfile(self.source, self.rule)
+        reader = self.device()
+        self.run_script('--apply')
+        shutil.rmtree(reader)
         self.state.write_text('active')
+        self.run_script('--rollback', success=False)
+        self.assertTrue((self.root / 'saved-state/original-policy').exists())
+        reader = self.device()
         self.run_script('--rollback')
         self.assertFalse(self.rule.exists())
         self.assertEqual(self.state.read_text(), 'active')
@@ -142,12 +148,47 @@ else:
         self.assertEqual((reader / 'power/control').read_text().strip(), 'auto')
         self.assertTrue(all(call == ['id', '-u'] for call in self.calls()))
 
-    def test_non_auto_initial_policy_rejected(self):
+    def test_original_on_policy_is_restored(self):
         reader = self.device(policy='on')
-        self.run_script('--apply', success=False)
-        self.assert_no_mutations()
-        self.assertFalse(self.rule.exists())
+        self.run_script('--apply')
+        self.run_script('--rollback')
         self.assertEqual((reader / 'power/control').read_text().strip(), 'on')
+
+    def test_noop_apply_does_not_interrupt_prompt(self):
+        self.device()
+        self.run_script('--apply')
+        before = len(self.calls())
+        self.run_script('--apply')
+        self.assertEqual(self.calls()[before:], [['id', '-u']])
+
+    def test_mixed_original_policies_are_restored(self):
+        first = self.device('1-1', policy='auto')
+        second = self.device('1-2', policy='on')
+        self.run_script('--apply')
+        self.run_script('--rollback')
+        self.assertEqual((first / 'power/control').read_text().strip(), 'auto')
+        self.assertEqual((second / 'power/control').read_text().strip(), 'on')
+
+    def test_missing_one_reader_keeps_original_state_for_retry(self):
+        self.device('1-1')
+        second = self.device('1-2', policy='on')
+        self.run_script('--apply')
+        shutil.rmtree(second)
+        self.run_script('--rollback', success=False)
+        self.assertTrue((self.root / 'saved-state/original-policy').exists())
+        second = self.device('1-2', policy='auto')
+        self.run_script('--rollback')
+        self.assertEqual((second / 'power/control').read_text().strip(), 'on')
+        self.assertFalse((self.root / 'saved-state/original-policy').exists())
+
+    def test_legacy_rule_without_saved_state_is_not_guessed(self):
+        reader = self.device(policy='on')
+        shutil.copyfile(self.source, self.rule)
+        self.run_script('--apply')
+        self.run_script('--rollback', success=False)
+        self.assertTrue(self.rule.exists())
+        self.assertEqual((reader / 'power/control').read_text().strip(), 'on')
+        self.assertTrue(all(call == ['id', '-u'] for call in self.calls()))
 
     def test_service_state_restored_after_udev_failure(self):
         self.device()
@@ -157,6 +198,8 @@ else:
                 self.state.write_text(initial)
                 self.run_script('--apply', success=False)
                 self.assertEqual(self.state.read_text(), initial)
+                self.rule.unlink(missing_ok=True)
+                (self.root / 'saved-state/original-policy').unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

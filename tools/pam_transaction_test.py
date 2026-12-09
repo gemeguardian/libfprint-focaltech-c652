@@ -155,6 +155,87 @@ class PamTransactionTests(unittest.TestCase):
                 config.restore(self.backup())
         self.assertEqual(self.snapshot(), self.original)
 
+    def test_rollback_refuses_later_changes_before_any_write(self):
+        for relative in ('etc/pam.d/common-auth', 'etc/pam.d/common-account',
+                         'var/lib/pam/seen', 'usr/share/pam-configs/fprintd-gnome',
+                         'etc/pam.d/common-new'):
+            with self.subTest(relative=relative):
+                with mock.patch.object(config, 'pam_update', side_effect=self.generate):
+                    config.apply()
+                backup = self.backup()
+                path = self.root / relative
+                original = path.read_bytes() if path.exists() else None
+                path.write_text('later package or administrator change\n')
+                changed = self.snapshot()
+                with mock.patch.object(config, 'pam_update') as updater:
+                    with self.assertRaisesRegex(ValueError, 'changed after apply'):
+                        config.restore(backup)
+                    updater.assert_not_called()
+                self.assertEqual(self.snapshot(), changed)
+                if original is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(original)
+                with mock.patch.object(config, 'pam_update', side_effect=self.rollback_generator):
+                    config.restore(backup)
+                import shutil
+                shutil.rmtree(backup)
+
+    def test_reapply_after_gdm_upgrade_only_edits_gdm(self):
+        with mock.patch.object(config, 'pam_update', side_effect=self.generate):
+            config.apply()
+        first_backup = self.backup()
+        self.gdm.write_text('# upgraded gdm configuration\n' + ORIGINAL_GDM)
+        before = self.snapshot()
+        with mock.patch.object(config, 'pam_update') as updater:
+            config.apply()
+            updater.assert_not_called()
+        after = self.snapshot()
+        self.assertEqual({k: v for k, v in before.items() if k != Path('etc/pam.d/gdm-fingerprint')},
+                         {k: v for k, v in after.items() if k != Path('etc/pam.d/gdm-fingerprint')})
+        backup = next(p for p in first_backup.parent.iterdir() if p != first_backup)
+        with mock.patch.object(config, 'pam_update') as updater:
+            config.restore(backup)
+            updater.assert_not_called()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_missing_gdm_has_clear_error_without_mutation(self):
+        self.gdm.unlink()
+        before = self.snapshot()
+        with mock.patch.object(config, 'pam_update') as updater:
+            with self.assertRaisesRegex(ValueError, 'GNOME fingerprint service is missing'):
+                config.apply()
+            updater.assert_not_called()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_failed_atomic_write_leaves_live_file_unchanged(self):
+        with mock.patch.object(config.os, 'fsync', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                config.atomic_text(self.common, 'replacement')
+        self.assertEqual(self.snapshot(), self.original)
+        self.assertEqual(list(self.common.parent.glob('common-auth.*')), [])
+
+    def test_corrupt_backup_refused_before_any_mutation(self):
+        with mock.patch.object(config, 'pam_update', side_effect=self.generate):
+            config.apply()
+        before = self.snapshot()
+        backup = self.backup()
+        (backup / 'etc/pam.d/common-auth').write_text('damaged backup')
+        with mock.patch.object(config, 'pam_update') as updater:
+            with self.assertRaisesRegex(ValueError, 'backup is damaged'):
+                config.restore(backup)
+            updater.assert_not_called()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_atomic_restore_preserves_original_permissions(self):
+        self.common.chmod(0o640)
+        with mock.patch.object(config, 'pam_update', side_effect=self.generate):
+            config.apply()
+        self.common.chmod(0o644)
+        with mock.patch.object(config, 'pam_update', side_effect=self.rollback_generator):
+            config.restore(self.backup())
+        self.assertEqual(stat.S_IMODE(self.common.stat().st_mode), 0o640)
+
     def test_invalid_backup_does_not_call_generator(self):
         outside = self.root / 'untrusted-backup'
         (outside / 'etc/pam.d').mkdir(parents=True)
