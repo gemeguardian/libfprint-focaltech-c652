@@ -4,10 +4,10 @@ MINGW  ?= x86_64-w64-mingw32-gcc
 
 all: tools/probe tools/capture
 
-tools/probe: tools/probe.c
+tools/probe: tools/probe.c tools/private_io.h tools/usb_drain.h
 	$(CC) $(CFLAGS) $< -o $@ $(USB)
 
-tools/capture: tools/capture.c
+tools/capture: tools/capture.c tools/private_io.h tools/usb_drain.h
 	$(CC) $(CFLAGS) $< -o $@ -lm $(USB)
 
 # Windows-side harness for the vendor matcher (needs mingw-w64 + wine)

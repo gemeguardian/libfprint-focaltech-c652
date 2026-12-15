@@ -3,7 +3,7 @@ Section: libs
 Priority: optional
 Maintainer: Ryan Leong <rjleong2002@gmail.com>
 Build-Depends: debhelper-compat (= 13), meson, ninja-build, pkg-config,
- libfprint-2-tod-dev, libfprint-2-dev, libgusb-dev, libopencv-dev
+ libfprint-2-tod-dev, libfprint-2-dev, libgusb-dev, libusb-1.0-0-dev, libopencv-dev, python3
 Standards-Version: 4.6.2
 Homepage: https://github.com/ryryry-3302/libfprint-focaltech-c652
 Vcs-Git: https://github.com/ryryry-3302/libfprint-focaltech-c652.git

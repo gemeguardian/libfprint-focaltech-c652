@@ -85,14 +85,8 @@ cv::Ptr<cv::SIFT> sift()
     return s;
 }
 
-}  // namespace
-
-extern "C" {
-
-int ft_image_quality(const uint16_t *px)
+int image_quality(const uint16_t *px, const cv::Mat &mask)
 {
-    cv::Mat norm, mask;
-    prep(px, norm, mask);
     double coverage = cv::countNonZero(mask) / (double)mask.total();
     if (coverage < 0.35) return FT_Q_PARTIAL;
     cv::Mat raw = raw_image(px);
@@ -102,10 +96,9 @@ int ft_image_quality(const uint16_t *px)
     return FT_Q_OK;
 }
 
-ft_features *ft_extract(const uint16_t *px)
+ft_features *extract_prepared(const cv::Mat &norm, const cv::Mat &mask)
 {
-    cv::Mat norm, mask, u8;
-    prep(px, norm, mask);
+    cv::Mat u8;
     cv::normalize(norm, u8, 0, 255, cv::NORM_MINMAX);
     u8.convertTo(u8, CV_8U);   // truncation, matching numpy astype(uint8)
     cv::Mat m8 = mask > 127;
@@ -114,6 +107,32 @@ ft_features *ft_extract(const uint16_t *px)
     sift()->detectAndCompute(u8, m8, kp, f->desc);
     for (auto &k : kp) f->pts.push_back(k.pt);
     return f;
+}
+
+}  // namespace
+
+extern "C" {
+
+int ft_image_quality(const uint16_t *px)
+{
+    cv::Mat norm, mask;
+    prep(px, norm, mask);
+    return image_quality(px, mask);
+}
+
+ft_features *ft_extract(const uint16_t *px)
+{
+    cv::Mat norm, mask;
+    prep(px, norm, mask);
+    return extract_prepared(norm, mask);
+}
+
+ft_features *ft_extract_checked(const uint16_t *px, int *quality)
+{
+    cv::Mat norm, mask;
+    prep(px, norm, mask);
+    *quality = image_quality(px, mask);
+    return *quality == FT_Q_OK ? extract_prepared(norm, mask) : nullptr;
 }
 
 int ft_feature_count(const ft_features *f) { return f ? (int)f->pts.size() : 0; }

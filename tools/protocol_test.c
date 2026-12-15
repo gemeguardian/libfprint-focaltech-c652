@@ -10,18 +10,46 @@ static void mock_sleep(gulong);
 static const int *states;
 static size_t state_count, state_index;
 static int command, captures, short_write, corrupt_status, pad;
-static UsbLink usb_link = { NULL, EP_IN, EP_OUT };
+static UsbLink usb_link = { .usb = NULL, .ep_in = EP_IN, .ep_out = EP_OUT };
 static gulong slept;
 
-static void mock_sleep(gulong us) { slept += us; }
+static GCancellable *cancel_on_sleep;
+static int cancel_endpoint, pending;
+static guint transfers, drained;
+static int split_image, image_offset;
+static void mock_sleep(gulong us) {
+  slept += us;
+  if (cancel_on_sleep) g_cancellable_cancel(cancel_on_sleep);
+}
 static gboolean mock_transfer(GUsbDevice *usb, guint8 ep, guint8 *buf, gsize len,
                               gsize *got, guint timeout, GCancellable *c, GError **err)
 {
-  if (c && g_cancellable_set_error_if_cancelled(c, err)) return FALSE;
+  /* Model synchronous GUsb: cancellation is checked by the driver. */
+  transfers++;
+  if (c && ep == cancel_endpoint) g_cancellable_cancel(c);
+  if (ep == usb_link.ep_in && command == -2) {
+    g_set_error_literal(err, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE, "unplugged");
+    return FALSE;
+  }
+  if (ep == usb_link.ep_in && command == -1) {
+    if (pending) { pending = 0; drained++; *got = 32; return TRUE; }
+    g_set_error_literal(err, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT, "quiet");
+    return FALSE;
+  }
   if (ep == usb_link.ep_out) {
-    command = buf[3]; *got = len - (short_write ? 1 : 0); return TRUE;
+    command = buf[3]; image_offset = 0; pending = 1; *got = len - (short_write ? 1 : 0); return TRUE;
   }
   g_assert_cmpuint(ep, ==, usb_link.ep_in);
+  if (split_image && command == 0x81) {
+    guint8 frame[FRAME_LEN] = {2, 0x28, 1, 4};
+    frame[FRAME_LEN - 1] = 0x28 ^ 1 ^ 4;
+    *got = MIN(len, MIN((gsize)64, sizeof(frame) - image_offset));
+    memcpy(buf, frame + image_offset, *got);
+    image_offset += *got;
+    if (image_offset == 128) g_cancellable_cancel(c);
+    return TRUE;
+  }
+  pending = 0;
   memset(buf, 0, len);
   buf[0] = 2; buf[3] = 4;
   if (command == 0x80) {
@@ -43,6 +71,7 @@ static void run_capture(const int *sequence, size_t n, int expected_captures)
   states = sequence; state_count = n; state_index = 0; captures = 0; slept = 0;
   guint16 pixels[FT_IMG_W * FT_IMG_H];
   g_autoptr(GError) err = NULL;
+  usb_link.needs_drain = FALSE;
   g_assert_true(capture_touch(&usb_link, pixels, NULL, &err));
   g_assert_no_error(err);
   g_assert_cmpint(captures, ==, expected_captures);
@@ -90,5 +119,64 @@ int main(void)
   guint16 pixels[FT_IMG_W * FT_IMG_H];
   g_assert_false(capture_touch(&usb_link, pixels, cancel, &err));
   g_assert_error(err, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_clear_error(&err);
+  g_cancellable_reset(cancel);
+  usb_link.needs_drain = FALSE;
+  states = clean; state_count = G_N_ELEMENTS(clean); state_index = 0;
+  cancel_on_sleep = cancel;
+  g_assert_false(capture_touch(&usb_link, pixels, cancel, &err));
+  g_assert_error(err, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_assert_cmpuint(state_index, ==, 1);
+  cancel_on_sleep = NULL; g_clear_error(&err);
+
+  for (int ep = 0; ep < 2; ++ep) {
+    g_cancellable_reset(cancel);
+    usb_link.needs_drain = FALSE;
+    states = clean; state_count = G_N_ELEMENTS(clean); state_index = 0;
+    cancel_endpoint = ep ? usb_link.ep_in : usb_link.ep_out;
+    transfers = 0;
+    g_assert_cmpint(finger_state(&usb_link, cancel, &err), ==, -1);
+    g_assert_error(err, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    g_assert_cmpuint(transfers, ==, ep ? 2 : 1);
+    g_assert_true(usb_link.needs_drain);
+    g_clear_error(&err);
+    // VerifyStart on the same link must drain before issuing another command.
+    cancel_endpoint = 0;
+    g_cancellable_reset(cancel);
+    command = -1; drained = 0;
+    states = clean; state_count = G_N_ELEMENTS(clean); state_index = 0;
+    g_assert_true(capture_touch(&usb_link, pixels, cancel, &err));
+    g_assert_no_error(err);
+    g_assert_cmpuint(drained, ==, ep ? 0 : 1);
+    g_assert_false(usb_link.needs_drain);
+  }
+  // Cancellation between image packets leaves a partial frame to be drained.
+  g_cancellable_reset(cancel);
+  split_image = 1;
+  guint8 frame[FRAME_LEN + 64];
+  gsize got;
+  g_assert_false(request(&usb_link, cmd_capture, sizeof cmd_capture,
+                         frame, sizeof frame, &got, cancel, &err));
+  g_assert_error(err, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_assert_cmpint(image_offset, ==, 128);
+  g_assert_true(usb_link.needs_drain);
+  g_clear_error(&err);
+  split_image = 0;
+  g_cancellable_reset(cancel);
+  command = -1; drained = 0;
+  states = clean; state_count = G_N_ELEMENTS(clean); state_index = 0;
+  g_assert_true(capture_touch(&usb_link, pixels, cancel, &err));
+  g_assert_no_error(err);
+  g_assert_cmpuint(drained, ==, 1);
+  g_assert_false(usb_link.needs_drain);
+
+  // Failed recovery must not submit an OUT command on the dirty link.
+  usb_link.needs_drain = TRUE; command = -2; transfers = 0; state_index = 0;
+  g_assert_false(capture_touch(&usb_link, pixels, cancel, &err));
+  g_assert_error(err, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE);
+  g_assert_cmpuint(transfers, ==, 1);
+  g_assert_cmpuint(state_index, ==, 0);
+  g_assert_true(usb_link.needs_drain);
+  g_clear_error(&err);
   puts("capture protocol tests passed");
 }

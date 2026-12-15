@@ -23,6 +23,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <libusb.h>
+#include <ctype.h>
+#include "private_io.h"
+#include "usb_drain.h"
 
 #define VID 0x2808
 #define PID 0xc652
@@ -92,11 +95,18 @@ int main(int argc, char **argv)
     if (argc != 3) { fprintf(stderr, "usage: %s <label> <count>\n", argv[0]); return 1; }
     const char *label = argv[1];
     int count = atoi(argv[2]);
+    if (!*label || count <= 0) { fprintf(stderr, "invalid label or sample count\n"); return 1; }
+    for (const unsigned char *c = (const unsigned char *)label; *c; ++c)
+        if (!isalnum(*c) && *c != '-' && *c != '_') {
+            fprintf(stderr, "label must contain only letters, digits, '-' or '_'\n"); return 1;
+        }
 
     char dir[512];
-    mkdir("dataset", 0755);
-    snprintf(dir, sizeof dir, "dataset/%s", label);
-    if (mkdir(dir, 0755) && errno != EEXIST) { perror(dir); return 1; }
+    if (private_mkdir("dataset") != 0) { perror("dataset"); return 1; }
+    if (snprintf(dir, sizeof dir, "dataset/%s", label) >= (int)sizeof dir) {
+        fprintf(stderr, "label too long\n"); return 1;
+    }
+    if (private_mkdir(dir) != 0) { perror(dir); return 1; }
 
     /* continue numbering after existing files */
     int start = 0;
@@ -111,7 +121,11 @@ int main(int argc, char **argv)
     }
     libusb_set_auto_detach_kernel_driver(h, 1);
     if (libusb_claim_interface(h, 0)) { fprintf(stderr, "claim failed\n"); return 1; }
-    { unsigned char b[64]; int n; while (!libusb_bulk_transfer(h, EP_IN, b, 64, &n, 100) && n > 0); }
+    int drained = drain_usb_endpoint(h, EP_IN);
+    if (drained != 0) {
+        fprintf(stderr, "cannot drain sensor: %s\n", libusb_error_name(drained));
+        libusb_release_interface(h, 0); libusb_close(h); libusb_exit(NULL); return 1;
+    }
 
     printf("Capturing %d samples of '%s'. Vary the position/angle slightly each time.\n", count, label);
     if (finger() == 1) { printf("Lift your finger first...\n"); wait_finger(0); }
@@ -137,10 +151,14 @@ int main(int argc, char **argv)
 
         char path[600];
         snprintf(path, sizeof path, "%s/%02d.pgm", dir, start + i);
-        FILE *f = fopen(path, "wb");
-        fprintf(f, "P5\n%d %d\n65535\n", W, H);
-        for (int k = 0; k < W * H; k++) { fputc(px[k] >> 8, f); fputc(px[k] & 0xff, f); }
-        fclose(f);
+        unsigned char pgm[64 + W * H * 2];
+        int hdr = snprintf((char *)pgm, 64, "P5\n%d %d\n65535\n", W, H);
+        for (int k = 0; k < W * H; k++) {
+            pgm[hdr + 2*k] = px[k] >> 8; pgm[hdr + 2*k + 1] = px[k] & 0xff;
+        }
+        if (private_write_file(path, pgm, (size_t)hdr + W * H * 2) != 0) {
+            perror(path); libusb_release_interface(h, 0); libusb_close(h); libusb_exit(NULL); return 1;
+        }
         printf("captured (mean %.0f, contrast %.0f)%s. Lift finger.\n", mean, sd,
                sd < 30 ? "  <- low contrast, partial touch?" : "");
         wait_finger(0);

@@ -27,6 +27,9 @@ int ft_image_quality(const uint16_t *px);
 
 /* Extract features from a raw sensor image (FT_IMG_W*FT_IMG_H, row-major). */
 ft_features *ft_extract(const uint16_t *px);
+/* Quality gate and extraction sharing one preparation; quality must be non-null.
+ * Returns NULL for a rejected image. Feature-count gating remains the caller's job. */
+ft_features *ft_extract_checked(const uint16_t *px, int *quality);
 int ft_feature_count(const ft_features *f);
 void ft_features_free(ft_features *f);
 

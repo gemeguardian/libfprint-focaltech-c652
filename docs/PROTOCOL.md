@@ -33,7 +33,7 @@ than 64 bytes arrive split across several bulk IN packets; read until
 
 ```
 send   02 00 03 80 02 01 80
-reply  02 00 02 04 FF cs       FF = 01 finger present, 00 none
+reply  02 00 02 04 FF cs       FF = 01 pending scan, 00 no new scan
 ```
 
 The c652 reply is 6 bytes; the 0752 variant returns 7.
@@ -53,9 +53,16 @@ image is **not encrypted**.
 
 - The sensor **scans by itself** when touched. The read-image command returns
   the latest stored scan; it does not trigger a new one.
-- The "finger present" flag **stays set until the stored scan is read**. If you
-  only poll status, it never clears after the first touch. To wait for a lift,
-  read and discard the scan while the flag is set.
+- The status flag **stays set until the stored scan is read**. It is not a
+  physical presence signal: after reading it can be zero while the finger
+  remains held. The driver clears stale pending scans and then requires a new
+  nonzero event before accepting a capture. Zero readings alone do not prove
+  that the finger has been lifted.
+- In one ten-hold diagnostic, three image reads per hold returned identical
+  pixel payloads. The intervals between completed reads were 166–171 ms, and
+  every intervening status poll returned zero. Repeated reads did not produce
+  a new frame in this experiment. This does not identify an undocumented
+  re-arm command or prove that every possible held-finger mode is unavailable.
 - No firmware upload or init sequence was needed when booting from Linux.
 
 ## Image characteristics

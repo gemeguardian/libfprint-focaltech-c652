@@ -93,6 +93,9 @@ To enable fingerprint auth for `sudo` / `polkit`, add `auth sufficient pam_fprin
 | Other fingers | 0/10 live, 0/40 offline |
 | Within 3 tries (Ubuntu's default) | about 96% expected |
 
+See [security notes](docs/SECURITY.md) and [validation](docs/VALIDATION.md) for
+USB cancellation, gallery parsing and diagnostic-export checks.
+
 ## Development build
 
 ```sh
