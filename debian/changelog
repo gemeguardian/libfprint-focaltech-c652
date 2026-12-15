@@ -1,3 +1,18 @@
+libfprint-2-tod1-focaltech-c652 (0.1.3) noble; urgency=medium
+
+  * Harden the USB reader lifecycle: check cancellation around bounded bulk
+    transfers, drain interrupted replies before the next scan, and bound the
+    stale-data drain on open while keeping reset-on-open recovery.
+  * Parse gallery blobs transactionally, rejecting truncated, oversized or
+    trailing-byte templates without importing a partial gallery.
+  * Write diagnostic exports atomically with private permissions, validate
+    capture labels and document unprivileged capture via the udev rule.
+  * Add opt-in Ubuntu GNOME PAM routing and reader power helper scripts
+    (not run automatically; see docs/UBUNTU-INTEGRATION.md).
+  * Add test suites covering the hardening paths and the optional helpers.
+
+ -- Ryan Leong <rjleong2002@gmail.com>  Tue, 15 Dec 2026 12:00:00 +0800
+
 libfprint-2-tod1-focaltech-c652 (0.1.2) noble; urgency=medium
 
   * Read the bulk USB endpoints from the device descriptors and accept frames

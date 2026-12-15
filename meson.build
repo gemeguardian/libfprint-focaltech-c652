@@ -1,5 +1,5 @@
 project('libfprint-focaltech-c652', ['c', 'cpp'],
-  version: '0.1.2',
+  version: '0.1.3',
   license: 'LGPL-2.1-or-later',
   default_options: ['warning_level=2', 'cpp_std=c++17', 'buildtype=release'])
 
