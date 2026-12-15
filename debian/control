@@ -3,7 +3,7 @@ Section: libs
 Priority: optional
 Maintainer: Ryan Leong <rjleong2002@gmail.com>
 Build-Depends: debhelper-compat (= 13), meson, ninja-build, pkg-config,
- libfprint-2-tod-dev, libfprint-2-dev, libgusb-dev, libopencv-dev
+ libfprint-2-tod-dev, libfprint-2-dev, libgusb-dev, libusb-1.0-0-dev, libopencv-dev, python3
 Standards-Version: 4.6.2
 Homepage: https://github.com/ryryry-3302/libfprint-focaltech-c652
 Vcs-Git: https://github.com/ryryry-3302/libfprint-focaltech-c652.git
@@ -18,6 +18,6 @@ Description: open-source fingerprint driver for FocalTech 2808:c652 sensors
  with USB ID 2808:c652 (Holtek bridge), found in some recent laptops.
  .
  Matching runs on the host (SIFT features + RANSAC) and needs no proprietary
- code. Enrolment takes 40 touches; touches that match confidently are learned
- to improve acceptance over time. Works with fprintd for login, lock screen,
+ code. Enrolment takes 40 touches, managed solely by fprintd without learned
+ side files. Works with fprintd for login, lock screen,
  sudo and polkit prompts.

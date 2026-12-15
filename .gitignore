@@ -27,6 +27,7 @@ engine-harness/out_*.txt
 engine-harness/manifest*.txt
 engine-harness/m_*.txt
 build/
+build-sanitize/
 # Debian build artifacts
 debian/.debhelper/
 debian/debhelper-build-stamp

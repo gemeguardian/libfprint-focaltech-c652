@@ -9,8 +9,8 @@
  *    the template stored by fprintd (FPI_PRINT_RAW, "fpi-data").
  *  - verify/identify: one touch, best inlier count against every gallery
  *    touch, accepted at >= threshold.
- *  - template update: touches accepted with a clear margin are appended to a
- *    root-only side file (fprintd never re-saves prints after enrolment).
+ *  - self-learning: high-confidence matches are saved in a side file (root only),
+ *    capped at MAX_UPDATES extra touches.
  *
  * USB transfers and feature extraction run in a GTask worker thread so the
  * libfprint main loop stays responsive; all fpi_* calls happen in callbacks.
@@ -22,8 +22,7 @@
 #include <errno.h>
 #include "ftmatch.h"
 
-/* Default bulk endpoints; dev_open reads the real ones from the descriptors
- * because firmware variants differ (e.g. 0x01/0x82 on bcdDevice 20.03). */
+/* Firmware variants expose different endpoints; detect them at open. */
 #define EP_OUT 0x03
 #define EP_IN  0x81
 #define FRAME_LEN (3 + 1 + FT_IMG_W * FT_IMG_H * 2 + 1)
@@ -37,6 +36,8 @@
 #define BLOB_VERSION       1
 #define RELEASE_READINGS   3
 #define RELEASE_POLL_US    25000
+#define DRAIN_TIMEOUT_MS   250
+#define MAX_DRAIN_BYTES    32768
 
 static const guint8 cmd_status[]  = { 0x02, 0x00, 0x03, 0x80, 0x02, 0x01, 0x80 };
 static const guint8 cmd_capture[] = { 0x02, 0x00, 0x01, 0x81, 0x80 };
@@ -45,6 +46,7 @@ typedef struct
 {
   GUsbDevice *usb;
   guint8      ep_in, ep_out;
+  gboolean    needs_drain;          /* interrupted request may leave a reply queued */
 } UsbLink;
 
 struct _FpiDeviceFocaltechC652
@@ -101,24 +103,37 @@ touches_deserialize (const guint8 *data, gsize len, GPtrArray *into)
 {
   guint32 n;
   gsize off = 4;
+  g_autoptr(GPtrArray) parsed =
+    g_ptr_array_new_with_free_func ((GDestroyNotify) ft_features_free);
 
   if (len < 4)
     return FALSE;
   memcpy (&n, data, 4);
+  if (n == 0 || n > MAX (NR_ENROLL_STAGES, MAX_UPDATES))
+    return FALSE;
   for (guint32 i = 0; i < n; i++)
     {
       guint32 tlen;
       ft_features *f;
 
-      if (off + 4 > len)
+      if (len - off < 4)
         return FALSE;
       memcpy (&tlen, data + off, 4);
       off += 4;
-      if (off + tlen > len || !(f = ft_deserialize (data + off, tlen, NULL)))
+      gsize consumed = 0;
+      if (tlen > len - off || !(f = ft_deserialize (data + off, tlen, &consumed)))
         return FALSE;
-      g_ptr_array_add (into, f);
+      g_ptr_array_add (parsed, f);
+      if (consumed != tlen)
+        return FALSE;
       off += tlen;
     }
+  if (off != len)
+    return FALSE;
+  /* Commit only after the entire blob has been validated. */
+  for (guint i = 0; i < parsed->len; i++)
+    g_ptr_array_add (into, g_ptr_array_index (parsed, i));
+  g_ptr_array_set_free_func (parsed, NULL);
   return TRUE;
 }
 
@@ -197,13 +212,36 @@ gallery_learn (Gallery *g, ft_features *touch)
 /* ------------------------------------------------------------------ */
 /* USB, run in the worker thread                                        */
 
+/* GUsb's synchronous API does not implement GCancellable. Check it on both
+ * sides of each bounded transfer so an abandoned verify can finish and release
+ * its claim even when no finger is ever placed on the sensor. */
 static gboolean
-request (const UsbLink *l, const guint8 *cmd, gsize cmd_len, guint8 *buf, gsize size,
+checked_bulk_transfer (GUsbDevice *usb, guint8 endpoint, guint8 *buf, gsize len,
+                       gsize *got, guint timeout, GCancellable *cancel, GError **error)
+{
+  g_autoptr(GError) transfer_error = NULL;
+  if (cancel && g_cancellable_set_error_if_cancelled (cancel, error))
+    return FALSE;
+  gboolean ok = g_usb_device_bulk_transfer (usb, endpoint, buf, len, got,
+                                           timeout, cancel, &transfer_error);
+  if (cancel && g_cancellable_set_error_if_cancelled (cancel, error))
+    return FALSE;
+  if (!ok)
+    {
+      g_propagate_error (error, g_steal_pointer (&transfer_error));
+      return FALSE;
+    }
+  return TRUE;
+}
+
+static gboolean
+request (UsbLink *l, const guint8 *cmd, gsize cmd_len, guint8 *buf, gsize size,
          gsize *got, GCancellable *c, GError **error)
 {
   gsize n, total = 0;
 
-  if (!g_usb_device_bulk_transfer (l->usb, l->ep_out, (guint8 *) cmd, cmd_len, &n, 1000, c, error))
+  l->needs_drain = TRUE;
+  if (!checked_bulk_transfer (l->usb, l->ep_out, (guint8 *) cmd, cmd_len, &n, 1000, c, error))
     return FALSE;
   if (n != cmd_len)
     {
@@ -212,7 +250,7 @@ request (const UsbLink *l, const guint8 *cmd, gsize cmd_len, guint8 *buf, gsize 
     }
   while (total < size)
     {
-      if (!g_usb_device_bulk_transfer (l->usb, l->ep_in, buf + total, size - total, &n, 2000, c, error))
+      if (!checked_bulk_transfer (l->usb, l->ep_in, buf + total, size - total, &n, 2000, c, error))
         return FALSE;
       if (n == 0)
         break;
@@ -221,6 +259,7 @@ request (const UsbLink *l, const guint8 *cmd, gsize cmd_len, guint8 *buf, gsize 
         break;
     }
   *got = total;
+  l->needs_drain = FALSE;
   return TRUE;
 }
 
@@ -240,9 +279,9 @@ frame_ok (const guint8 *b, gsize n)
   return x == b[3 + len] && b[3] == 0x04;
 }
 
-/* 1 finger present, 0 absent, -1 error */
+/* Pending scan flag: 1 available, 0 clear, -1 error; not physical presence. */
 static int
-finger_state (const UsbLink *l, GCancellable *c, GError **error)
+finger_state (UsbLink *l, GCancellable *c, GError **error)
 {
   guint8 b[64];
   gsize n;
@@ -257,17 +296,27 @@ finger_state (const UsbLink *l, GCancellable *c, GError **error)
   return b[4] == 1;
 }
 
-/* Wait for a finger to be lifted, then placed, then read one image. */
+static gboolean drain_stale_data (UsbLink *l, GCancellable *cancel, GError **error);
+
+/* Clear pending scans, wait for a newly set flag, then read one image. */
 static gboolean
-capture_touch (const UsbLink *l, guint16 *px, GCancellable *c, GError **error)
+capture_touch (UsbLink *l, guint16 *px, GCancellable *c, GError **error)
 {
   guint8 frame[FRAME_LEN + 64];
   int stable = 0, f;
   gsize n;
 
-  /* the firmware latches "finger" until the stored scan is read: discard it */
-  /* Clear any latched scan, then debounce a real lift. The old 400 ms
-   * interval discarded a new touch made while the UI already requested it. */
+  /* VerifyStop can interrupt a request mid-reply without releasing the device.
+   * Recover on the next scan, using its new cancellable, before sending OUT. */
+  if (l->needs_drain)
+    {
+      if (!drain_stale_data (l, c, error))
+        return FALSE;
+      l->needs_drain = FALSE;
+    }
+
+  /* Consume pending scans until the flag stays clear. This alone does not
+   * prove a physical lift; the next phase still requires a newly set flag. */
   while (stable < RELEASE_READINGS)
     {
       if ((f = finger_state (l, c, error)) < 0)
@@ -333,10 +382,9 @@ scan_worker (GTask *task, gpointer source, gpointer data, GCancellable *c)
       g_task_return_error (task, error);
       return;
     }
-  j->quality = ft_image_quality (px);
+  j->feat = ft_extract_checked (px, &j->quality);
   if (j->quality == FT_Q_OK)
     {
-      j->feat = ft_extract (px);
       if (ft_feature_count (j->feat) < MIN_FEATURES)
         j->quality = FT_Q_FEW_FEATURES;
     }
@@ -601,15 +649,48 @@ find_endpoints (UsbLink *l, GUsbDevice *usb)
   fp_dbg ("using endpoints IN 0x%02x OUT 0x%02x", l->ep_in, l->ep_out);
 }
 
+static gboolean
+drain_stale_data (UsbLink *l, GCancellable *cancel, GError **error)
+{
+  const gint64 deadline = g_get_monotonic_time () + DRAIN_TIMEOUT_MS * 1000;
+  guint8 buf[64];
+  gsize total = 0;
+
+  while (total < MAX_DRAIN_BYTES)
+    {
+      g_autoptr(GError) transfer_error = NULL;
+      gsize n = 0;
+      gint64 remaining = deadline - g_get_monotonic_time ();
+      if (cancel && g_cancellable_set_error_if_cancelled (cancel, error))
+        return FALSE;
+      if (remaining <= 0)
+        break;
+      guint timeout = MIN (100, MAX (1, remaining / 1000));
+      if (!checked_bulk_transfer (l->usb, l->ep_in, buf, sizeof buf, &n,
+                                       timeout, cancel, &transfer_error))
+        {
+          if (g_error_matches (transfer_error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
+            return TRUE; /* Quiet endpoint: nothing left to drain. */
+          g_propagate_error (error, g_steal_pointer (&transfer_error));
+          return FALSE;
+        }
+      if (n == 0)
+        return TRUE;
+      total += n;
+    }
+  g_set_error_literal (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                       "USB endpoint did not become idle within the drain limit");
+  return FALSE;
+}
+
 static void
 dev_open (FpDevice *dev)
 {
   FpiDeviceFocaltechC652 *self = FPI_DEVICE_FOCALTECH_C652 (dev);
   GError *error = NULL;
   GUsbDevice *usb = fpi_device_get_usb_device (dev);
-  guint8 b[64];
-  gsize n;
 
+  /* Preserve upstream reset recovery for wedged readers after resume/crash. */
   if (!g_usb_device_reset (usb, &error) ||
       !g_usb_device_claim_interface (usb, 0, 0, &error))
     {
@@ -617,8 +698,13 @@ dev_open (FpDevice *dev)
       return;
     }
   find_endpoints (&self->link, usb);
-  while (g_usb_device_bulk_transfer (usb, self->link.ep_in, b, sizeof b, &n, 100, NULL, NULL) && n > 0)
-    ;                                     /* drain stale data */
+  if (!drain_stale_data (&self->link, fpi_device_get_cancellable (dev), &error))
+    {
+      g_usb_device_release_interface (usb, 0, 0, NULL);
+      fpi_device_open_complete (dev, error);
+      return;
+    }
+  self->link.needs_drain = FALSE;
   fpi_device_open_complete (dev, NULL);
 }
 

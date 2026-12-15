@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "private_io.h"
 
 static void enroll_progress (FpDevice *dev, gint stage, FpPrint *print G_GNUC_UNUSED, gpointer data G_GNUC_UNUSED, GError *error)
 {
@@ -59,11 +60,19 @@ int main (int argc, char **argv)
           fprintf (stderr, "enroll: %s\n", err->message);
           return 1;
         }
-      guchar *data; gsize len;
-      fp_print_serialize (print, &data, &len, &err);
-      g_file_set_contents (argv[2], (gchar *) data, len, &err);
+      g_autofree guchar *data = NULL;
+      gsize len;
+      if (!fp_print_serialize (print, &data, &len, &err))
+        {
+          fprintf (stderr, "serialize: %s\n", err->message);
+          return 1;
+        }
+      if (private_write_file (argv[2], data, len) != 0)
+        {
+          perror (argv[2]);
+          return 1;
+        }
       printf ("saved %s (%zu bytes)\n", argv[2], len);
-      g_free (data);
     }
   else
     {
