@@ -56,6 +56,9 @@ struct _FpiDeviceFocaltechC652
   int        enroll_stage;
   GPtrArray *enroll_touches;        /* ft_features* */
   UsbLink    link;                  /* set in dev_open */
+  guint8     drain_buf[64];
+  gsize      drain_total;
+  gint64     drain_deadline;
 };
 
 G_DECLARE_FINAL_TYPE (FpiDeviceFocaltechC652, fpi_device_focaltech_c652, FPI,
@@ -683,29 +686,129 @@ drain_stale_data (UsbLink *l, GCancellable *cancel, GError **error)
   return FALSE;
 }
 
+/* Never run synchronous g_usb_device_bulk_transfer() on the main thread:
+ * libgusb spins a nested GMainLoop on the default context, which can dispatch
+ * fprintd's _fprint_device_client_vanished() reentrantly while ACTION_CLAIM
+ * is active and deadlock forever. Run reset/claim in a worker thread and drain
+ * stale packets asynchronously using the same timeout and byte budget. */
 static void
-dev_open (FpDevice *dev)
+open_drain_fail (FpDevice *dev, GUsbDevice *usb, GError *error)
+{
+  g_usb_device_release_interface (usb, 0, 0, NULL);
+  fpi_device_open_complete (dev, error);
+  g_object_unref (dev);
+}
+
+static void open_drain_cb (GObject *src, GAsyncResult *res, gpointer user_data);
+
+static void
+open_drain_step (FpDevice *dev, GUsbDevice *usb)
 {
   FpiDeviceFocaltechC652 *self = FPI_DEVICE_FOCALTECH_C652 (dev);
+  GCancellable *cancel = fpi_device_get_cancellable (dev);
+  GError *cancel_error = NULL;
+  gint64 remaining = self->drain_deadline - g_get_monotonic_time ();
+  guint timeout;
+
+  if (cancel && g_cancellable_set_error_if_cancelled (cancel, &cancel_error))
+    {
+      open_drain_fail (dev, usb, cancel_error);
+      return;
+    }
+  if (self->drain_total >= MAX_DRAIN_BYTES || remaining <= 0)
+    {
+      open_drain_fail (dev, usb,
+                       g_error_new_literal (FP_DEVICE_ERROR, FP_DEVICE_ERROR_PROTO,
+                                            "USB endpoint did not become idle within the drain limit"));
+      return;
+    }
+  timeout = MIN (100, MAX (1, remaining / 1000));
+  g_usb_device_bulk_transfer_async (usb, self->link.ep_in,
+                                    self->drain_buf, sizeof self->drain_buf,
+                                    timeout, cancel, open_drain_cb, dev);
+}
+
+static void
+open_drain_cb (GObject *src, GAsyncResult *res, gpointer user_data)
+{
+  FpDevice *dev = FP_DEVICE (user_data);
+  FpiDeviceFocaltechC652 *self = FPI_DEVICE_FOCALTECH_C652 (dev);
+  GUsbDevice *usb = G_USB_DEVICE (src);
+  GCancellable *cancel = fpi_device_get_cancellable (dev);
+  GError *cancel_error = NULL;
+  g_autoptr(GError) transfer_error = NULL;
+  gssize n = g_usb_device_bulk_transfer_finish (usb, res, &transfer_error);
+
+  if (cancel && g_cancellable_set_error_if_cancelled (cancel, &cancel_error))
+    {
+      open_drain_fail (dev, usb, cancel_error);
+      return;
+    }
+  if (n < 0)
+    {
+      if (g_error_matches (transfer_error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_TIMED_OUT))
+        {
+          self->link.needs_drain = FALSE;
+          fpi_device_open_complete (dev, NULL);
+          g_object_unref (dev);
+          return;
+        }
+      open_drain_fail (dev, usb, g_steal_pointer (&transfer_error));
+      return;
+    }
+  if (n == 0)
+    {
+      self->link.needs_drain = FALSE;
+      fpi_device_open_complete (dev, NULL);
+      g_object_unref (dev);
+      return;
+    }
+  self->drain_total += (gsize) n;
+  open_drain_step (dev, usb);
+}
+
+static void
+open_worker (GTask *task, gpointer source, gpointer data, GCancellable *c)
+{
+  GUsbDevice *usb = fpi_device_get_usb_device (FP_DEVICE (source));
   GError *error = NULL;
-  GUsbDevice *usb = fpi_device_get_usb_device (dev);
 
   /* Preserve upstream reset recovery for wedged readers after resume/crash. */
   if (!g_usb_device_reset (usb, &error) ||
       !g_usb_device_claim_interface (usb, 0, 0, &error))
     {
+      g_task_return_error (task, error);
+      return;
+    }
+  g_task_return_boolean (task, TRUE);
+}
+
+static void
+open_worker_cb (GObject *src, GAsyncResult *res, gpointer data)
+{
+  FpDevice *dev = FP_DEVICE (src);
+  FpiDeviceFocaltechC652 *self = FPI_DEVICE_FOCALTECH_C652 (dev);
+  GUsbDevice *usb = fpi_device_get_usb_device (dev);
+  GError *error = NULL;
+
+  if (!g_task_propagate_boolean (G_TASK (res), &error))
+    {
       fpi_device_open_complete (dev, error);
       return;
     }
   find_endpoints (&self->link, usb);
-  if (!drain_stale_data (&self->link, fpi_device_get_cancellable (dev), &error))
-    {
-      g_usb_device_release_interface (usb, 0, 0, NULL);
-      fpi_device_open_complete (dev, error);
-      return;
-    }
-  self->link.needs_drain = FALSE;
-  fpi_device_open_complete (dev, NULL);
+  self->drain_total = 0;
+  self->drain_deadline = g_get_monotonic_time () + DRAIN_TIMEOUT_MS * 1000;
+  open_drain_step (g_object_ref (dev), usb);
+}
+
+static void
+dev_open (FpDevice *dev)
+{
+  GTask *task = g_task_new (dev, NULL, open_worker_cb, NULL);
+
+  g_task_run_in_thread (task, open_worker);
+  g_object_unref (task);
 }
 
 static void

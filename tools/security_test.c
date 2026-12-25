@@ -5,6 +5,7 @@
 #include <string.h>
 static GCancellable *cancel;
 static GError *open_error;
+static gboolean open_done;
 static guint packets, mode, reset_calls, claim_calls, release_calls;
 static FpDevice *device;
 static gint64 clock_us;
@@ -22,7 +23,7 @@ static gboolean mock_claim(GUsbDevice *d, gint i, GUsbDeviceClaimInterfaceFlags 
   return TRUE;
 }
 static gboolean mock_release(GUsbDevice *d, gint i, GUsbDeviceClaimInterfaceFlags f, GError **e) { release_calls++; return TRUE; }
-static void mock_complete(FpDevice *d, GError *e) { open_error = e; }
+static void mock_complete(FpDevice *d, GError *e) { open_error = e; open_done = TRUE; }
 static gint64 mock_clock(void) { return clock_us; }
 static gboolean mock_bulk(GUsbDevice *d, guint8 ep, guint8 *buf, gsize len, gsize *n, guint t, GCancellable *c, GError **e) {
   if (c && g_cancellable_set_error_if_cancelled(c, e)) return FALSE;
@@ -34,6 +35,20 @@ static gboolean mock_bulk(GUsbDevice *d, guint8 ep, guint8 *buf, gsize len, gsiz
   if (mode == 4) clock_us += 100000;
   *n = len; memset(buf, 0x42, len); return TRUE;
 }
+static void mock_bulk_async(GUsbDevice *d, guint8 ep, guint8 *buf, gsize len,
+                            guint t, GCancellable *c, GAsyncReadyCallback cb, gpointer data) {
+  GTask *task = g_task_new(NULL, NULL, cb, data);
+  GError *err = NULL;
+  gsize n = 0;
+  if (mock_bulk(d, ep, buf, len, &n, t, c, &err))
+    g_task_return_int(task, (gssize)n);
+  else
+    g_task_return_error(task, err);
+  g_object_unref(task);
+}
+static gssize mock_bulk_finish(GUsbDevice *d, GAsyncResult *res, GError **e) {
+  return g_task_propagate_int(G_TASK(res), e);
+}
 #define fpi_device_get_usb_device mock_get
 #define fpi_device_get_cancellable mock_cancel
 #define g_usb_device_get_interfaces mock_interfaces
@@ -42,8 +57,17 @@ static gboolean mock_bulk(GUsbDevice *d, guint8 ep, guint8 *buf, gsize len, gsiz
 #define g_usb_device_release_interface mock_release
 #define fpi_device_open_complete mock_complete
 #define g_usb_device_bulk_transfer mock_bulk
+#define g_usb_device_bulk_transfer_async mock_bulk_async
+#define g_usb_device_bulk_transfer_finish mock_bulk_finish
 #define g_get_monotonic_time mock_clock
 #include "../src/focaltech_c652.c"
+
+static void run_open(void) {
+  open_done = FALSE;
+  dev_open(device);
+  while (!open_done)
+    g_main_context_iteration(NULL, TRUE);
+}
 
 static void reset_counters(void) {
   packets = 0; clock_us = 0;
@@ -57,7 +81,7 @@ static void assert_open_failed_cleanup(void) {
 static void continuous(void) {
   if (g_test_subprocess()) {
     mode = 0; reset_counters();
-    dev_open(device);
+    run_open();
     g_assert_nonnull(open_error);
     g_assert_cmpuint(packets, <, 1024);
     assert_open_failed_cleanup();
@@ -69,7 +93,7 @@ static void continuous(void) {
 }
 static void quiet(void) {
   for (mode = 1; mode <= 2; mode++) {
-    reset_counters(); dev_open(device);
+    reset_counters(); run_open();
     g_assert_no_error(open_error);
     g_assert_cmpuint(packets, <=, 3);
     g_assert_cmpuint(packets, >, 0);
@@ -79,13 +103,13 @@ static void quiet(void) {
   }
 }
 static void unplug(void) {
-  mode = 3; reset_counters(); dev_open(device);
+  mode = 3; reset_counters(); run_open();
   g_assert_error(open_error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE);
   assert_open_failed_cleanup();
   g_clear_error(&open_error);
 }
 static void deadline(void) {
-  mode = 4; reset_counters(); dev_open(device);
+  mode = 4; reset_counters(); run_open();
   g_assert_nonnull(open_error);
   g_assert_cmpuint(packets, <=, 3);
   assert_open_failed_cleanup();
@@ -93,19 +117,37 @@ static void deadline(void) {
 }
 static void cancelled(void) {
   cancel = g_cancellable_new(); g_cancellable_cancel(cancel);
-  mode = 0; reset_counters(); dev_open(device);
+  mode = 0; reset_counters(); run_open();
   g_assert_error(open_error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
   assert_open_failed_cleanup();
   g_clear_error(&open_error); g_clear_object(&cancel);
 }
 static void claim_failure(void) {
-  mode = 5; reset_counters(); dev_open(device);
+  mode = 5; reset_counters(); run_open();
   g_assert_error(open_error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_BUSY);
   g_assert_cmpuint(reset_calls, ==, 1);
   g_assert_cmpuint(claim_calls, ==, 1);
   g_assert_cmpuint(release_calls, ==, 0);
   g_assert_cmpuint(packets, ==, 0);
   g_clear_error(&open_error);
+}
+static gboolean mark_dispatched(gpointer data) {
+  *(gboolean *)data = TRUE;
+  return G_SOURCE_REMOVE;
+}
+static void no_reentrancy(void) {
+  gboolean dispatched = FALSE;
+  mode = 1; reset_counters(); open_done = FALSE;
+  g_idle_add(mark_dispatched, &dispatched);
+  dev_open(device);
+  g_assert_false(dispatched);
+  g_assert_false(open_done);
+  while (!open_done) g_main_context_iteration(NULL, TRUE);
+  g_assert_true(dispatched);
+  g_assert_no_error(open_error);
+  g_assert_cmpuint(reset_calls, ==, 1);
+  g_assert_cmpuint(claim_calls, ==, 1);
+  g_assert_cmpuint(release_calls, ==, 0);
 }
 static void parser_atomic(void) {
   guint8 blob[148] = {0};
@@ -173,7 +215,7 @@ static void learning_retained(void) {
   g_assert_cmpint(g_rmdir(dir), ==, 0);
 }
 static void reset_failure(void) {
-  mode = 6; reset_counters(); dev_open(device);
+  mode = 6; reset_counters(); run_open();
   g_assert_error(open_error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_IO);
   g_assert_cmpuint(reset_calls, ==, 1);
   g_assert_cmpuint(claim_calls, ==, 0);
@@ -191,6 +233,7 @@ int main(int argc, char **argv) {
   g_test_add_func("/usb/deadline", deadline);
   g_test_add_func("/usb/cancel", cancelled);
   g_test_add_func("/usb/claim-failure", claim_failure);
+  g_test_add_func("/usb/no-reentrancy", no_reentrancy);
   g_test_add_func("/parser/atomic", parser_atomic);
   g_test_add_func("/parser/bounds", parser_bounds);
   g_test_add_func("/storage/learning-retained", learning_retained);
